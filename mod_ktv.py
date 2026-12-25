@@ -1,8 +1,55 @@
+import re
+
 from support_site import (MetadataServerUtil, SiteDaumTv, SiteTmdbTv,
                           SiteTvingTv, SiteUtil, SiteWatchaKTv, SiteWavveTv,
                           SupportTving, SupportWavve)
 
 from .setup import *
+
+# 티빙 회차(E) 코드 -> 프로그램(P) 코드. 새로고침마다 다시 검색하지 않도록 찾은 결과만 보관
+TVING_EPISODE_TO_PROGRAM = {}
+
+
+def find_tving_program_code(tving_id, title):
+    """
+    Daum의 티빙 링크가 프로그램(P)이 아닌 회차(E) 코드일 때 프로그램 코드를 찾는다.
+
+    티빙 검색 결과 중 회차 목록에 해당 회차 코드가 실제로 있는 프로그램만 사용한다.
+    찾지 못하면 받은 값을 그대로 돌려준다.
+    """
+    tving_id = str(tving_id)
+    if not tving_id.startswith('E'):
+        return tving_id
+    if tving_id in TVING_EPISODE_TO_PROGRAM:
+        return TVING_EPISODE_TO_PROGRAM[tving_id]
+    try:
+        title = str(title or '').strip()
+        # 시즌 표기를 뺀 제목으로도 검색
+        base = re.sub(r'\s*(시즌\s*)?\d+\s*$', '', title).strip() or title
+        normalize = lambda text: re.sub(r'<[^>]*>|[^0-9a-z가-힣]', '', str(text or '').lower())
+        checked = []
+        for keyword in dict.fromkeys([title, base]):
+            for item in SupportTving.search(keyword) or []:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get('code') or '')
+                if not code.startswith('P') or code in checked or normalize(base) not in normalize(item.get('title')):
+                    continue
+                if len(checked) >= 10:
+                    break
+                checked.append(code)
+                for page in range(1, 10):
+                    data = SupportTving.get_frequency_programid(code, page=page) or {}
+                    if any((x.get('episode') or {}).get('code') == tving_id for x in data.get('result') or []):
+                        TVING_EPISODE_TO_PROGRAM[tving_id] = code
+                        logger.info(f'Tving episode to program: {title=} {tving_id} -> {code}')
+                        return code
+                    if data.get('has_more') == 'N' or not data.get('result'):
+                        break
+        logger.warning(f'Tving program not found: {title=} {tving_id=} {checked=}')
+    except Exception as e:
+        logger.warning(f'Tving program lookup failed: {title=} {tving_id=} {e!r}')
+    return tving_id
 
 
 class ModuleKtv(PluginModuleBase):
@@ -166,7 +213,8 @@ class ModuleKtv(PluginModuleBase):
                 if 'tving_episode_id' in show['extra_info']:
                     SiteTvingTv.apply_tv_by_episode_code(show, show['extra_info']['tving_episode_id'], apply_plot=False, apply_image=True)
                 elif 'tving_id' in show['extra_info']:
-                    tving_program = SupportTving.get_program_programid(show['extra_info']['tving_id'])
+                    tving_id = find_tving_program_code(show['extra_info']['tving_id'], show.get('title') or title)
+                    tving_program = SupportTving.get_program_programid(tving_id)
                     if tving_program:
                         SiteTvingTv._apply_tv_by_program(show, tving_program, apply_plot=False, apply_image=True)
                 else: #use_tving 정도
